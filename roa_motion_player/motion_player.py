@@ -6,6 +6,7 @@ from pathlib import Path
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool
 import yaml
@@ -54,6 +55,17 @@ class MotionPlayer(Node):
             "motion_catalog_file", "config/motion_catalog.yaml").value)
         gain_file = str(self.declare_parameter(
             "gain_profiles_file", "config/gain_profiles.yaml").value)
+        # Motor IDs that are never published, e.g. when a CAN bus is removed
+        # from the hardware interface configuration.
+        excluded = self.declare_parameter(
+            "excluded_motor_ids", Parameter.Type.INTEGER_ARRAY).value
+        self.excluded_motor_ids = frozenset(int(i) for i in (excluded or []))
+        unknown_excluded = sorted(self.excluded_motor_ids - set(CONFIGURED_MOTOR_IDS))
+        if unknown_excluded:
+            raise ValueError(
+                f"excluded_motor_ids contains unknown motor IDs: {unknown_excluded}")
+        self.command_motor_ids = tuple(
+            i for i in CONFIGURED_MOTOR_IDS if i not in self.excluded_motor_ids)
 
         if self.publish_rate <= 0.0 or self.interpolation_time <= 0.0:
             raise ValueError("publish_rate_hz and interpolation_time must be positive")
@@ -115,7 +127,8 @@ class MotionPlayer(Node):
             f"{code}->{name}" for code, name in sorted(self.button_map.items()))
         self.get_logger().info(
             f"motion player ready; state={self.state}; interpolation="
-            f"{self.interpolation_time:.3f}s; buttons: {mapping}")
+            f"{self.interpolation_time:.3f}s; buttons: {mapping}; "
+            f"excluded_motor_ids: {sorted(self.excluded_motor_ids) or 'none'}")
 
     def _resolve(self, value):
         path = Path(value)
@@ -188,6 +201,12 @@ class MotionPlayer(Node):
         missing = [name for name in button_map.values() if name not in motions]
         if missing:
             raise ValueError(f"{path}: buttons reference unknown motions: {missing}")
+        for name in sorted(set(button_map.values())):
+            used = set(motions[name]["samples"][0]) & self.excluded_motor_ids
+            if used:
+                raise ValueError(
+                    f"{path}: button motion '{name}' drives excluded motor IDs "
+                    f"{sorted(used)}")
         return motions, button_map
 
     @staticmethod
@@ -301,7 +320,7 @@ class MotionPlayer(Node):
         if self.previous_command is not None:
             step = max(
                 abs(self.current_pose[i] - self.previous_command[i])
-                for i in CONFIGURED_MOTOR_IDS)
+                for i in self.command_motor_ids)
             dt = max(0.0, now - self.previous_publish_time)
             allowed_step = (
                 self.max_command_velocity * dt + self.command_step_tolerance)
@@ -314,7 +333,7 @@ class MotionPlayer(Node):
         message = MotorCommandArray()
         message.header.stamp = self.get_clock().now().to_msg()
         message.header.frame_id = "roa_motion_player"
-        for motor_id in CONFIGURED_MOTOR_IDS:
+        for motor_id in self.command_motor_ids:
             lower, upper = POSITION_LIMITS[motor_id]
             kp, kd = self.current_gains[motor_id]
             command = MotorCommand()
